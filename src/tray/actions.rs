@@ -103,8 +103,10 @@ pub(super) fn show_in_folder(path: &Path) {
 
 pub(super) fn shell_open(path: &Path) {
     let p = HSTRING::from(path.as_os_str());
-    unsafe {
-        ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    // Returns a value of 32 or less when Windows couldn't open it.
+    let r = unsafe { ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if (r.0 as isize) <= 32 {
+        log!("opening {} failed (ShellExecute {})", path.display(), r.0 as isize);
     }
 }
 
