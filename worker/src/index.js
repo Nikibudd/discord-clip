@@ -357,10 +357,10 @@ async function announce(env, guild) {
   } catch (e) {
     console.error(`making an invite for server ${guild.id} failed:`, String(e));
   }
-  const server = `**${escapeMarkdown(name || guild.id)}**`;
+  const server = escapeMarkdown(name || guild.id);
   const content = link
-    ? `Added to ${server}: ${link}`
-    : `Added to ${server}, but I couldn't make an invite link there (I need the Create Invite permission).`;
+    ? `${server}: ${link}`
+    : `${server}: couldn't make an invite link (the bot needs the Create Invite permission there).`;
   await discord(env, "POST", `/channels/${channel}/messages`, { content, allowed_mentions: { parse: [] } });
 }
 
