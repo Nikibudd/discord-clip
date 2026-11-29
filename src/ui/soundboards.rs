@@ -72,6 +72,16 @@ pub struct SoundboardsPage {
     loaded_from: String,
     invite_text: String,
     invites: Option<Pending<Invites>>,
+    /// The links `invites` was looked up for, to check again later.
+    looked_up: String,
+    /// Open the add-bot page as soon as the lookup answers (#95).
+    open_first: bool,
+    /// The add-bot page opened last: the server's name and its link.
+    opened: Option<(String, String)>,
+    /// The window had focus last frame (checking again when it comes back).
+    was_focused: bool,
+    /// That check, while it runs.
+    recheck: Option<Pending<Invites>>,
     /// The sound playing, by id (#81).
     playing: Option<(String, Playback)>,
     /// A sound being downloaded to play.
@@ -133,6 +143,7 @@ impl SoundboardsPage {
         if self.loaded_from != cfg.soundboard_url {
             self.loaded = None;
             self.invites = None;
+            self.opened = None;
         }
         let loaded = self.loaded.get_or_insert_with(|| {
             let l = Arc::new(Mutex::new(Loaded { loading: true, ..Default::default() }));
@@ -142,6 +153,15 @@ impl SoundboardsPage {
         self.loaded_from.clone_from(&cfg.soundboard_url);
         let loaded = loaded.clone();
         self.poll(ui.ctx(), &loaded);
+
+        // Adding the bot first; the form keeps the reading width, the cards
+        // below use the window.
+        ui.scope(|ui| {
+            ui.set_max_width(ui.available_width().min(super::READING_WIDTH));
+            self.add_servers(ui, service.clone());
+        });
+        divider(ui);
+
         if let Some(e) = &self.error {
             status_line(ui, Some(pal().red), e, pal().red);
             ui.add_space(12.0);
@@ -163,13 +183,6 @@ impl SoundboardsPage {
         }
         self.show_dialogs(ui.ctx(), &service, &loaded);
         self.show_toast(ui);
-
-        divider(ui);
-        // The form keeps the reading width; the cards above use the window.
-        ui.scope(|ui| {
-            ui.set_max_width(ui.available_width().min(super::READING_WIDTH));
-            self.add_servers(ui, service);
-        });
     }
 
     /// Checks the download, the playback and a delete in progress.
@@ -421,8 +434,8 @@ impl SoundboardsPage {
         section_label(ui, "Add more servers");
         text(
             ui,
-            "Paste invite links to soundboard servers that don't have the bot yet. Each one gets a link to add \
-             it; that needs Manage Server in that server.",
+            "Paste an invite link to a soundboard server that doesn't have the bot yet. Add bot opens Discord's \
+             page for adding it, with the server already picked; that needs Manage Server in that server.",
             14.0,
             Weight::Regular,
             pal().header_secondary,
@@ -446,30 +459,70 @@ impl SoundboardsPage {
         ui.add_space(8.0);
         let busy = self.invites.as_ref().is_some_and(|p| p.lock().unwrap().is_none());
         let has_text = !self.invite_text.trim().is_empty();
-        let label = if busy { "Looking…" } else { "Find servers" };
+        let label = if busy { "Looking…" } else { "Add bot" };
         if button_enabled(ui, label, ButtonKind::Primary, 32.0, has_text && !busy).clicked() {
-            let text = self.invite_text.clone();
-            // The bot may have been added somewhere since the list loaded.
-            self.loaded = None;
-            self.invites = Some(spawn_call(ui.ctx(), move || service.invites(&text)));
+            self.look_up(ui.ctx(), &service, self.invite_text.clone());
         }
-        let Some(invites) = &self.invites else { return };
+        // Back from adding the bot: check again, so it shows up. The list
+        // stays as it is meanwhile, so its buttons don't vanish under a click.
+        let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.was_focused && self.opened.is_some() && !busy && self.recheck.is_none() {
+            let (service, links) = (service.clone(), self.looked_up.clone());
+            self.recheck = Some(spawn_call(ui.ctx(), move || service.invites(&links)));
+        }
+        self.was_focused = focused;
+        if let Some(done) = self.recheck.as_ref().and_then(|p| p.lock().unwrap().take()) {
+            self.recheck = None;
+            match done {
+                Ok(new) => {
+                    let added = |i: &Invites| i.servers.iter().filter(|s| s.has_bot).count();
+                    let before = self.invites.as_ref().and_then(|p| p.lock().unwrap().as_ref().and_then(|r| r.as_ref().ok()).map(added));
+                    // Reload the cards only when the bot got added somewhere.
+                    if before != Some(added(&new)) {
+                        self.loaded = None;
+                    }
+                    self.invites = Some(super::settings::answered(Ok(new)));
+                }
+                Err(e) => crate::log!("checking the invite links again failed: {e}"),
+            }
+        }
+
+        let Some(invites) = self.invites.clone() else { return };
         let answer = invites.lock().unwrap();
         match &*answer {
             None => {}
             Some(Err(e)) => {
+                self.open_first = false;
                 ui.add_space(8.0);
                 status_line(ui, Some(pal().red), e, pal().red);
             }
             Some(Ok(found)) => {
+                // Straight to the first server without the bot.
+                if std::mem::take(&mut self.open_first) {
+                    if let Some(s) = found.servers.iter().find(|s| !s.has_bot && s.install_url.is_some()) {
+                        let link = s.install_url.clone().unwrap();
+                        open_add_bot(&s.name, link.clone());
+                        self.opened = Some((s.name.clone(), link));
+                    }
+                }
                 ui.add_space(8.0);
-                for s in &found.servers {
+                if let [only] = found.servers.as_slice() {
+                    if only.has_bot {
+                        let msg = format!("The bot is already in {}.", only.name);
+                        status_line(ui, Some(GREEN_BTN), &msg, pal().text_normal);
+                    }
+                }
+                for s in found.servers.iter().filter(|_| found.servers.len() > 1 || !found.servers[0].has_bot) {
                     let width = ui.available_width();
                     ui.allocate_ui_with_layout(vec2(width, 40.0), Layout::right_to_left(Align::Center), |ui| {
                         match &s.install_url {
                             Some(link) if !s.has_bot => {
-                                if button(ui, "Add bot", ButtonKind::Primary).clicked() {
-                                    send(Command::OpenUrl(link.clone()));
+                                let opened = self.opened.as_ref().is_some_and(|(_, l)| l == link);
+                                let kind = if opened { ButtonKind::Secondary } else { ButtonKind::Primary };
+                                let label = if opened { "Open again" } else { "Add bot" };
+                                if button(ui, label, kind).clicked() {
+                                    open_add_bot(&s.name, link.clone());
+                                    self.opened = Some((s.name.clone(), link.clone()));
                                 }
                             }
                             _ => {
@@ -480,6 +533,16 @@ impl SoundboardsPage {
                             text(ui, s.name.as_str(), 15.0, Weight::Semibold, pal().header_primary);
                         });
                     });
+                }
+                // Bot added there: stop checking when the window gets focus.
+                let missing = |l: &String| found.servers.iter().any(|s| !s.has_bot && s.install_url.as_ref() == Some(l));
+                if self.opened.as_ref().is_some_and(|(_, l)| !missing(l)) {
+                    self.opened = None;
+                }
+                if let Some((name, _)) = &self.opened {
+                    ui.add_space(4.0);
+                    let msg = format!("Opened adding the bot to {name} in your browser.");
+                    text(ui, msg, 13.0, Weight::Regular, pal().text_muted);
                 }
                 if !found.invalid.is_empty() {
                     let n = found.invalid.len();
@@ -492,10 +555,23 @@ impl SoundboardsPage {
                 }
                 if found.servers.iter().any(|s| !s.has_bot) {
                     ui.add_space(4.0);
-                    text(ui, "After adding the bot, press Find servers again to check.", 13.0, Weight::Regular, pal().text_muted);
+                    text(ui, "The list checks again when you come back to this window.", 13.0, Weight::Regular, pal().text_muted);
                 }
             }
         }
+    }
+
+    /// Looks the invite links up, then opens the add-bot page for the first
+    /// server without the bot once the answer is there.
+    fn look_up(&mut self, ctx: &egui::Context, service: &Service, links: String) {
+        // The bot may have been added somewhere since the list loaded.
+        self.loaded = None;
+        self.open_first = true;
+        self.opened = None;
+        self.recheck = None;
+        self.looked_up.clone_from(&links);
+        let service = service.clone();
+        self.invites = Some(spawn_call(ctx, move || service.invites(&links)));
     }
 }
 
@@ -715,4 +791,10 @@ fn chip(ui: &mut Ui, server: &str, s: &Sound, state: &ChipState) -> Option<Click
         return Some(Click::Menu(SoundRef { server: server.into(), sound: s.id.clone() }, at));
     }
     None
+}
+
+/// Opens the page for adding the bot to a server in the browser.
+fn open_add_bot(server: &str, link: String) {
+    crate::log!("opening the add-bot page for {server}");
+    send(Command::OpenUrl(link));
 }

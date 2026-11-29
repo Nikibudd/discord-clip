@@ -23,6 +23,19 @@ The bot token lives only in the Worker. The app only knows the Worker's URL and,
    Without Node, paste `src/index.js` into the Worker's code editor in the dashboard and click **Deploy**.
 5. **Check:** open the Worker's URL. It should answer `{"ok":true,"bot":{...}}`. If you set an upload key, it answers 401 instead, which also shows it's running.
 
+### Optional: post invite links when the bot joins a server
+
+The bot can post an invite link to every new server it's added to, in a channel you pick in the app (Settings → Soundboard → **Invite links channel**). The channel is stored in the Worker, so it's the same for everyone using it.
+
+1. **Storage:** in this folder, run `npx wrangler kv namespace create SETTINGS`. In `wrangler.jsonc`, add the `kv_namespaces` line it prints (see `wrangler.example.jsonc`), then `npx wrangler deploy`. Or in the dashboard: **Storage & Databases → KV**, create a namespace, then in the Worker **Settings → Bindings → Add → KV namespace** with the name `SETTINGS`.
+2. **Public key:** in the Developer Portal, copy the **Public Key** from the app's **General Information** tab. Add it to the Worker as `DISCORD_PUBLIC_KEY` (type Text or Secret).
+3. **Events:** in the Developer Portal's **Webhooks** tab, set the **Endpoint URL** to `https://<your worker>/events`, turn **Events** on and tick **Application Authorized**. Discord checks the URL when you save; that only works after step 2 is deployed.
+4. **Channel:** pick it in the app. The bot must be allowed to send messages there.
+
+The bot makes a never-expiring invite on the server's system channel, or else the first channel it may make invites on. It's added with **Create Invite** for this; servers that added it before may not give it that (most do, through @everyone). Each server is posted about once: adding the bot to it again later doesn't post again.
+
+Without an upload key, anyone with the Worker's URL can change the channel, just as they can upload.
+
 ## API
 
 Every request sends `Authorization: Key <UPLOAD_KEY>` when a key is set.
@@ -38,9 +51,13 @@ Every request sends `Authorization: Key <UPLOAD_KEY>` when a key is set.
 | `POST /upload` with `{ user, guild, name, sound, emoji?, volume? }` | `201 { id, name }`. `sound` is `data:audio/mpeg;base64,…` (or `audio/ogg`), at most 512 KB and 5.2 s; `name` is 2–32 characters; `emoji` is a Unicode emoji or a custom emoji id; `volume` is 0–1. |
 | `PATCH /sounds/<server id>/<sound id>?user=<id>` with `{ name?, emoji?, volume? }` | `{ id, name, emoji, volume }`. Changes one of the bot's sounds; an empty `emoji` removes it. Same rules as `/upload`. |
 | `DELETE /sounds/<server id>/<sound id>?user=<id>` | `204`. Deletes one of the bot's sounds. |
+| `GET /servers/<server id>/channels?user=<id>` | `{ channels: [{ id, name }] }`: the server's text channels the bot may send messages in, in Discord's order. |
+| `GET /settings` | `{ available, events, announce_channel }`. `available` is false without the `SETTINGS` storage; `events` is false without `DISCORD_PUBLIC_KEY`. `announce_channel` is `null` (off) or `{ id, name, guild_id, guild_name }`, with `missing: true` when the bot can't see the channel any more. |
+| `PUT /settings` with `{ user, announce_channel: "<channel id>" \| null }` | Same as `GET /settings`. Checks the user is in that channel's server and the bot may send messages there. `null` turns it off. |
+| `POST /events` | Discord's webhook events, checked by Discord's signature instead of the upload key. |
 
 Errors come back as `{ error }` with a matching status code. When Discord refused, the answer also carries Discord's own reply as `discord`. The server's audit log names the user id of whoever uploaded, changed or deleted a sound. Sounds added by people (not the bot) can't be changed or deleted: Discord refuses with 403.
 
 **Updating:** after pulling a newer version, deploy again (`npx wrangler deploy` in this folder). The secrets stay.
 
-The bot is added with only the **Create Expressions** permission, so it can add sounds and change or delete its own, but not anyone else's.
+The bot is added with only the **Create Expressions** and **Create Invite** permissions, so it can add sounds and change or delete its own, but not anyone else's.

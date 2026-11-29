@@ -32,6 +32,31 @@ struct SoundboardForm {
     key: String,
     /// The last "Save" check: the bot's name, or what went wrong.
     check: Option<Pending<String>>,
+    announce: AnnounceForm,
+}
+
+/// Settings → Soundboard → Invite links channel (#94): where the bot posts an
+/// invite link when it's added to a server. Stored in the service, so it's
+/// shared by everyone using it.
+#[derive(Default)]
+struct AnnounceForm {
+    /// The address it was loaded from (reload when it changes).
+    loaded_from: String,
+    loading: Option<Pending<AnnounceInfo>>,
+    info: Option<AnnounceInfo>,
+    /// The server picked in the first dropdown (index into `info.servers`).
+    server: Option<usize>,
+    /// That server's channels, once loaded.
+    channels: Option<(String, Pending<Vec<crate::soundboard::Channel>>)>,
+    saving: Option<Pending<crate::soundboard::Settings>>,
+    error: Option<String>,
+}
+
+struct AnnounceInfo {
+    settings: crate::soundboard::Settings,
+    servers: Vec<crate::soundboard::Server>,
+    /// Your Discord id; `None` when Discord isn't open.
+    user: Option<String>,
 }
 
 impl SettingsPage {
@@ -493,10 +518,16 @@ impl SoundboardForm {
             ui.add_space(8.0);
             text(ui, "Your servers, their free slots and adding the bot to more are on the Soundboards page.", 14.0, Weight::Regular, pal().text_muted);
         }
+        if let Some(service) = crate::soundboard::Service::configured(cfg) {
+            ui.add_space(20.0);
+            self.announce.show(ui, service, &cfg.soundboard_url);
+        }
     }
 
     /// Saves the address and key, then checks the service answers.
     fn save(&mut self, ctx: &egui::Context, cfg: &Config) {
+        // A new key may unlock the settings: load them again.
+        self.announce = AnnounceForm::default();
         let url = match crate::config::validate_soundboard_url(self.url.as_deref().unwrap_or("")) {
             Ok(u) => u,
             Err(e) => {
@@ -517,5 +548,165 @@ impl SoundboardForm {
             Some(service) => Some(spawn_call(ctx, move || service.check())),
             None => None, // turned off
         };
+    }
+}
+
+impl AnnounceForm {
+    fn show(&mut self, ui: &mut Ui, service: crate::soundboard::Service, url: &str) {
+        text(ui, "Invite links channel", 16.0, Weight::Semibold, pal().header_primary);
+        ui.add_space(4.0);
+        text(
+            ui,
+            "When the bot is added to a new server, it posts an invite link to that server here. \
+             Saved in the soundboard service, so it's the same for everyone in your group.",
+            14.0,
+            Weight::Regular,
+            pal().header_secondary,
+        );
+        ui.add_space(8.0);
+
+        if self.loaded_from != url {
+            *self = AnnounceForm { loaded_from: url.to_string(), ..Default::default() };
+        }
+        if self.info.is_none() && self.loading.is_none() {
+            let service = service.clone();
+            self.loading = Some(spawn_call(ui.ctx(), move || {
+                let settings = service.settings()?;
+                let servers = if settings.available { service.servers()? } else { Vec::new() };
+                let user = crate::discord_voice::ask_own_id();
+                Ok(AnnounceInfo { settings, servers, user })
+            }));
+        }
+        self.poll();
+        if let Some(e) = &self.error {
+            status_line(ui, Some(pal().red), e, pal().red);
+            ui.add_space(8.0);
+        }
+        let Some(info) = &self.info else {
+            if self.loading.is_some() {
+                status_line(ui, None, "Loading…", pal().text_muted);
+            }
+            return;
+        };
+        // A copy, so picking can change the form (it's small).
+        let info = AnnounceInfo { settings: info.settings.clone(), servers: info.servers.clone(), user: info.user.clone() };
+
+        if !info.settings.available {
+            text(
+                ui,
+                "Your group's soundboard service can't do this yet. Whoever set it up can turn it on (see the setup guide).",
+                14.0,
+                Weight::Regular,
+                pal().text_muted,
+            );
+            return;
+        }
+        let current = info.settings.announce_channel.clone();
+        match &current {
+            None => status_line(ui, None, "Off: invite links aren't posted.", pal().text_muted),
+            Some(c) if c.missing => {
+                status_line(ui, Some(pal().yellow), "The bot can't see the chosen channel any more. Pick another one.", pal().yellow)
+            }
+            Some(c) => {
+                let at = match (&c.name, &c.guild_name) {
+                    (Some(n), Some(g)) => format!("Posts in #{n} on {g}."),
+                    (Some(n), None) => format!("Posts in #{n}."),
+                    _ => format!("Posts in channel {}.", c.id),
+                };
+                status_line(ui, Some(GREEN_BTN), &at, pal().text_normal);
+            }
+        }
+        if current.is_some() && !info.settings.events {
+            ui.add_space(4.0);
+            text(
+                ui,
+                "Discord isn't sending the service its events yet, so nothing gets posted. See the setup guide.",
+                14.0,
+                Weight::Regular,
+                pal().yellow,
+            );
+        }
+        ui.add_space(8.0);
+        let Some(user) = info.user.clone() else {
+            text(ui, "Open Discord to change it: the app needs it to know who you are.", 14.0, Weight::Regular, pal().text_muted);
+            return;
+        };
+        let saving = self.saving.is_some();
+
+        // Server: "Off", then the bot's servers.
+        let mut options = vec!["Off".to_string()];
+        options.extend(info.servers.iter().map(|s| s.name.clone()));
+        let current_server = current.as_ref().and_then(|c| c.guild_id.as_deref());
+        let server = self.server.or_else(|| info.servers.iter().position(|s| Some(s.id.as_str()) == current_server));
+        let selected = Some(server.map_or(0, |i| i + 1));
+        let (_, picked) = dropdown(ui, "announce-server", &options, selected, !saving);
+        match picked {
+            Some(0) if current.is_some() || self.server.is_some() => {
+                self.server = None;
+                self.channels = None;
+                let service = service.clone();
+                self.saving = Some(spawn_call(ui.ctx(), move || service.set_announce_channel(None, &user)));
+                return;
+            }
+            Some(i) if i > 0 && Some(i - 1) != server => self.server = Some(i - 1),
+            _ => {}
+        }
+
+        // Channel: that server's text channels the bot can post in.
+        let Some(server) = self.server.or(server) else { return };
+        let server_id = info.servers[server].id.clone();
+        if self.channels.as_ref().is_none_or(|(id, _)| *id != server_id) {
+            let (service, user, id) = (service.clone(), user.clone(), server_id.clone());
+            self.channels = Some((server_id.clone(), spawn_call(ui.ctx(), move || service.channels(&id, &user))));
+        }
+        ui.add_space(8.0);
+        let (_, pending) = self.channels.as_ref().unwrap();
+        let answer = pending.lock().unwrap();
+        match &*answer {
+            None => status_line(ui, None, "Loading channels…", pal().text_muted),
+            Some(Err(e)) => status_line(ui, Some(pal().red), e, pal().red),
+            Some(Ok(list)) if list.is_empty() => {
+                text(ui, "The bot can't send messages in any channel there.", 14.0, Weight::Regular, pal().yellow);
+            }
+            Some(Ok(list)) => {
+                let names: Vec<String> = list.iter().map(|c| format!("#{}", c.name)).collect();
+                let selected = list.iter().position(|c| current.as_ref().is_some_and(|cur| cur.id == c.id));
+                let (_, picked) = dropdown(ui, "announce-channel", &names, selected, !saving);
+                if let Some(i) = picked.filter(|i| Some(*i) != selected) {
+                    let (service, id) = (service.clone(), list[i].id.clone());
+                    drop(answer);
+                    self.saving = Some(spawn_call(ui.ctx(), move || service.set_announce_channel(Some(&id), &user)));
+                    return;
+                }
+            }
+        }
+        drop(answer);
+        if saving {
+            ui.add_space(4.0);
+            status_line(ui, None, "Saving…", pal().text_muted);
+        }
+    }
+
+    /// Takes the answers of the load and a save in progress.
+    fn poll(&mut self) {
+        if let Some(done) = self.loading.as_ref().and_then(|p| p.lock().unwrap().take()) {
+            self.loading = None;
+            match done {
+                Ok(info) => self.info = Some(info),
+                Err(e) => self.error = Some(format!("Couldn't load the invite links channel: {e}")),
+            }
+        }
+        if let Some(done) = self.saving.as_ref().and_then(|p| p.lock().unwrap().take()) {
+            self.saving = None;
+            match done {
+                Ok(settings) => {
+                    if let Some(info) = &mut self.info {
+                        info.settings = settings;
+                    }
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(format!("Couldn't save the channel: {e}")),
+            }
+        }
     }
 }
