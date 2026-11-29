@@ -12,6 +12,12 @@
 //   POST /upload                   adds a sound
 //   PATCH  /sounds/<server>/<sound>?user=<id>   changes one of the bot's sounds
 //   DELETE /sounds/<server>/<sound>?user=<id>   deletes one of the bot's sounds
+//   GET  /servers/<id>/channels?user=<id>       text channels the bot can post in
+//   GET  /settings                 the shared settings (#94)
+//   PUT  /settings                 changes them
+//   POST /events                   Discord's webhook events (signed by Discord,
+//                                  so no upload key): posts an invite link when
+//                                  the bot is added to a server (#94)
 //
 // The free plan allows 50 Discord calls per request, so every request makes
 // only a few.
@@ -19,9 +25,21 @@
 const API = "https://discord.com/api/v10";
 
 // Permission bits (BigInt: they don't fit in 32 bits).
+const CREATE_INSTANT_INVITE = 1n << 0n;
 const ADMINISTRATOR = 1n << 3n;
+const VIEW_CHANNEL = 1n << 10n;
+const SEND_MESSAGES = 1n << 11n;
 const CREATE_GUILD_EXPRESSIONS = 1n << 43n;
-const PERMISSIONS = String(CREATE_GUILD_EXPRESSIONS);
+const ALL_PERMISSIONS = (1n << 64n) - 1n;
+// Create Invite lets the bot post an invite link to a server it's added to.
+const PERMISSIONS = String(CREATE_GUILD_EXPRESSIONS | CREATE_INSTANT_INVITE);
+
+// Channel types the bot can post in: text and announcement channels.
+const TEXT_CHANNELS = [0, 5];
+
+// KV keys (binding SETTINGS).
+const ANNOUNCE_CHANNEL = "announce_channel";
+const ANNOUNCED = "announced:";
 
 // Soundboard slots per boost tier. Discord doesn't report the limit.
 const SLOTS = [8, 24, 36, 48];
@@ -32,18 +50,30 @@ const INVITE = /(?:discord\.gg|discord(?:app)?\.com\/invite)\/([A-Za-z0-9-]{2,32
 const MAX_INVITES = 25;
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       if (!env.DISCORD_BOT_TOKEN) {
         return json({ error: "DISCORD_BOT_TOKEN is not set on this Worker." }, 500);
+      }
+      const url = new URL(request.url);
+      const path = url.pathname.replace(/\/+$/, "") || "/";
+      // Discord signs these instead of sending the upload key.
+      if (request.method === "POST" && path === "/events") {
+        return await events(request, env, ctx);
       }
       if (!keyOk(request, env)) {
         return json({ error: "Wrong or missing upload key." }, 401);
       }
 
-      const url = new URL(request.url);
-      const path = url.pathname.replace(/\/+$/, "") || "/";
       const one = path.match(/^\/servers\/(\d{15,21})$/);
+      const channels = path.match(/^\/servers\/(\d{15,21})\/channels$/);
+      if (request.method === "GET" && channels) {
+        return await serverChannels(env, channels[1], userParam(url));
+      }
+      if (request.method === "GET" && path === "/settings") return await getSettings(env);
+      if (request.method === "PUT" && path === "/settings") {
+        return await putSettings(env, await body(request));
+      }
       if (request.method === "GET" && path === "/") return await status(env);
       if (request.method === "GET" && path === "/servers") {
         return await servers(env);
@@ -257,6 +287,233 @@ function checkVolume(value) {
 // A Unicode emoji or a custom emoji's id.
 function emojiFields(emoji) {
   return SNOWFLAKE.test(emoji) ? { emoji_id: emoji, emoji_name: null } : { emoji_id: null, emoji_name: emoji };
+}
+
+// --- Invite links channel (#94) -------------------------------------------
+
+// Discord's webhook events. Answers at once (Discord waits 3 s at most) and
+// does the Discord calls afterwards.
+async function events(request, env, ctx) {
+  if (!env.DISCORD_PUBLIC_KEY) {
+    return json({ error: "DISCORD_PUBLIC_KEY is not set on this Worker." }, 500);
+  }
+  const raw = await request.text();
+  if (!(await signedByDiscord(request, raw, env.DISCORD_PUBLIC_KEY))) {
+    return json({ error: "Bad signature." }, 401);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    throw new BadRequest("The request body must be JSON.");
+  }
+  // type 0 is Discord's PING when the URL is saved; type 1 is an event.
+  const ev = payload?.event;
+  const data = ev?.data;
+  // integration_type 0: added to a server (1 would be a user install).
+  if (payload?.type === 1 && ev?.type === "APPLICATION_AUTHORIZED" && data?.integration_type === 0 && data.guild?.id) {
+    ctx.waitUntil(
+      announce(env, data.guild).catch((e) => console.error(`announcing server ${data.guild.id} failed:`, String(e))),
+    );
+  }
+  return new Response(null, { status: 204 });
+}
+
+// Discord signs each event with Ed25519 over timestamp + body.
+async function signedByDiscord(request, raw, publicKey) {
+  const sig = request.headers.get("X-Signature-Ed25519") || "";
+  const ts = request.headers.get("X-Signature-Timestamp") || "";
+  if (!/^[0-9a-f]{128}$/i.test(sig) || !ts) return false;
+  try {
+    const key = await crypto.subtle.importKey("raw", hexBytes(publicKey.trim()), { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify({ name: "Ed25519" }, key, hexBytes(sig), new TextEncoder().encode(ts + raw));
+  } catch (e) {
+    console.error("checking the event signature failed:", String(e));
+    return false;
+  }
+}
+
+function hexBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+// The bot was added to a server: post an invite link to it in the chosen
+// channel. Once per server, so authorizing it again doesn't post again.
+async function announce(env, guild) {
+  if (!env.SETTINGS) return;
+  const channel = await env.SETTINGS.get(ANNOUNCE_CHANNEL);
+  if (!channel) return;
+  if (await env.SETTINGS.get(ANNOUNCED + guild.id)) return;
+  await env.SETTINGS.put(ANNOUNCED + guild.id, new Date().toISOString());
+
+  let name = guild.name;
+  let link = null;
+  try {
+    const info = await botView(env, guild.id);
+    name = info.guild.name || name;
+    link = await makeInvite(env, info);
+  } catch (e) {
+    console.error(`making an invite for server ${guild.id} failed:`, String(e));
+  }
+  const server = `**${escapeMarkdown(name || guild.id)}**`;
+  const content = link
+    ? `Added to ${server}: ${link}`
+    : `Added to ${server}, but I couldn't make an invite link there (I need the Create Invite permission).`;
+  await discord(env, "POST", `/channels/${channel}/messages`, { content, allowed_mentions: { parse: [] } });
+}
+
+// A never-expiring invite: on the system channel, or else the first channel
+// the bot may make invites on. Gives up after a few refusals.
+async function makeInvite(env, info) {
+  const usable = info.channels
+    .filter((c) => TEXT_CHANNELS.includes(c.type) && has(channelPermissions(info, c), VIEW_CHANNEL | CREATE_INSTANT_INVITE))
+    .sort(byPosition(info.channels));
+  const system = usable.find((c) => c.id === info.guild.system_channel_id);
+  const tries = (system ? [system, ...usable.filter((c) => c !== system)] : usable).slice(0, 3);
+  for (const c of tries) {
+    try {
+      const inv = await discord(env, "POST", `/channels/${c.id}/invites`, { max_age: 0, max_uses: 0, unique: false });
+      return `https://discord.gg/${inv.code}`;
+    } catch (e) {
+      if (!(e instanceof DiscordError && e.status === 403)) throw e;
+    }
+  }
+  return null;
+}
+
+// Text channels of a server the bot can post in, for picking one in the app.
+async function serverChannels(env, guildId, user) {
+  await requireMember(env, guildId, user);
+  const info = await botView(env, guildId);
+  return json({
+    channels: postable(info).map((c) => ({ id: c.id, name: c.name })),
+  });
+}
+
+function postable(info) {
+  return info.channels
+    .filter((c) => TEXT_CHANNELS.includes(c.type) && has(channelPermissions(info, c), VIEW_CHANNEL | SEND_MESSAGES))
+    .sort(byPosition(info.channels));
+}
+
+async function getSettings(env) {
+  if (!env.SETTINGS) return json({ available: false, announce_channel: null });
+  const id = await env.SETTINGS.get(ANNOUNCE_CHANNEL);
+  return json({ available: true, events: !!env.DISCORD_PUBLIC_KEY, announce_channel: id ? await describeChannel(env, id) : null });
+}
+
+// Body: { user, announce_channel: "<channel id>" | null }.
+async function putSettings(env, input) {
+  if (!env.SETTINGS) {
+    throw new BadRequest("This Worker has no SETTINGS storage yet; see the setup guide.", 501);
+  }
+  if (!("announce_channel" in input)) throw new BadRequest("Nothing to change.");
+  const id = input.announce_channel;
+  if (id === null || id === "") {
+    await env.SETTINGS.delete(ANNOUNCE_CHANNEL);
+    return await getSettings(env);
+  }
+  const user = String(input.user ?? "");
+  if (!SNOWFLAKE.test(user)) throw new BadRequest("Missing or invalid user id.");
+  if (!SNOWFLAKE.test(String(id))) throw new BadRequest("Invalid channel id.");
+  let channel;
+  try {
+    channel = await discord(env, "GET", `/channels/${id}`);
+  } catch (e) {
+    if (e instanceof DiscordError && (e.status === 404 || e.status === 403)) {
+      throw new BadRequest("The bot can't see that channel.", 400);
+    }
+    throw e;
+  }
+  if (!channel.guild_id || !TEXT_CHANNELS.includes(channel.type)) {
+    throw new BadRequest("That isn't a text channel in a server.");
+  }
+  await requireMember(env, channel.guild_id, user);
+  const info = await botView(env, channel.guild_id);
+  const c = info.channels.find((x) => x.id === channel.id) || channel;
+  if (!has(channelPermissions(info, c), VIEW_CHANNEL | SEND_MESSAGES)) {
+    throw new BadRequest("The bot isn't allowed to send messages in that channel.");
+  }
+  await env.SETTINGS.put(ANNOUNCE_CHANNEL, channel.id);
+  return json({
+    available: true,
+    events: !!env.DISCORD_PUBLIC_KEY,
+    announce_channel: { id: channel.id, name: channel.name, guild_id: info.guild.id, guild_name: info.guild.name },
+  });
+}
+
+// The saved channel with its and its server's names; `missing` when the bot
+// can't see it any more (deleted, or the bot was removed).
+async function describeChannel(env, id) {
+  try {
+    const c = await discord(env, "GET", `/channels/${id}`);
+    const g = c.guild_id ? await discord(env, "GET", `/guilds/${c.guild_id}`) : null;
+    return { id, name: c.name, guild_id: c.guild_id ?? null, guild_name: g?.name ?? null };
+  } catch (e) {
+    if (e instanceof DiscordError && (e.status === 404 || e.status === 403)) {
+      return { id, name: null, guild_id: null, guild_name: null, missing: true };
+    }
+    throw e;
+  }
+}
+
+// A server as the bot sees it: the server (with its roles), the bot's member
+// and the channels. Three Discord calls.
+async function botView(env, guildId) {
+  const me = botId(env) || (await discord(env, "GET", "/users/@me")).id;
+  const [guild, member, channels] = await Promise.all([
+    discord(env, "GET", `/guilds/${guildId}`),
+    discord(env, "GET", `/guilds/${guildId}/members/${me}`),
+    discord(env, "GET", `/guilds/${guildId}/channels`),
+  ]);
+  return { guild, member, channels, me };
+}
+
+// The bot's permissions in a channel, as Discord computes them: the
+// @everyone role and its roles, then the channel's overwrites.
+function channelPermissions(info, channel) {
+  const { guild, member, me } = info;
+  if (guild.owner_id === me) return ALL_PERMISSIONS;
+  const roles = new Map((guild.roles || []).map((r) => [r.id, BigInt(r.permissions ?? "0")]));
+  let p = roles.get(guild.id) ?? 0n;
+  for (const id of member.roles || []) p |= roles.get(id) ?? 0n;
+  if (p & ADMINISTRATOR) return ALL_PERMISSIONS;
+  const over = channel.permission_overwrites || [];
+  const apply = (o) => {
+    if (o) p = (p & ~BigInt(o.deny ?? "0")) | BigInt(o.allow ?? "0");
+  };
+  apply(over.find((o) => o.id === guild.id));
+  let allow = 0n;
+  let deny = 0n;
+  for (const o of over) {
+    if (o.type === 0 && o.id !== guild.id && (member.roles || []).includes(o.id)) {
+      allow |= BigInt(o.allow ?? "0");
+      deny |= BigInt(o.deny ?? "0");
+    }
+  }
+  p = (p & ~deny) | allow;
+  apply(over.find((o) => o.type === 1 && o.id === me));
+  return p;
+}
+
+function has(p, bits) {
+  return (p & bits) === bits;
+}
+
+// Sorts channels like Discord lists them: by category, then position.
+function byPosition(all) {
+  const pos = new Map(all.map((c) => [c.id, c.position ?? 0]));
+  const key = (c) => [c.parent_id ? pos.get(c.parent_id) ?? 0 : -1, c.position ?? 0];
+  return (a, b) => {
+    const [x, y] = [key(a), key(b)];
+    return x[0] - y[0] || x[1] - y[1] || a.name.localeCompare(b.name);
+  };
+}
+
+function escapeMarkdown(s) {
+  return String(s).replace(/[\\*_~`|>]/g, "\\$&");
 }
 
 // --- Discord lookups -------------------------------------------------------
