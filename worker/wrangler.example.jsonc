@@ -12,4 +12,9 @@
   "workers_dev": true,
   "preview_urls": false,
   "observability": { "enabled": true }
+  // Optional (#94): storage for the shared settings, e.g. the channel the bot
+  // posts invite links in. Create it with
+  // `npx wrangler kv namespace create SETTINGS`, then remove the // below
+  // and paste the id it prints. Add a comma after the line above.
+  // "kv_namespaces": [{ "binding": "SETTINGS", "id": "paste-the-id-here" }]
 }

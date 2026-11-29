@@ -90,6 +90,36 @@ pub struct Invites {
     pub invalid: Vec<String>,
 }
 
+/// The service's shared settings (#94).
+#[derive(Clone, Debug, Deserialize)]
+pub struct Settings {
+    /// False when the Worker has no storage for them (or is older than #94).
+    #[serde(default)]
+    pub available: bool,
+    /// False when Discord's events aren't set up, so nothing gets posted.
+    #[serde(default)]
+    pub events: bool,
+    /// Where invite links to new servers go; `None` = off.
+    pub announce_channel: Option<AnnounceChannel>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AnnounceChannel {
+    pub id: String,
+    pub name: Option<String>,
+    pub guild_id: Option<String>,
+    pub guild_name: Option<String>,
+    /// The bot can't see it any more.
+    #[serde(default)]
+    pub missing: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+}
+
 /// What to upload.
 pub struct Upload<'a> {
     pub user: &'a str,
@@ -184,6 +214,27 @@ impl Service {
     /// Deletes one of the bot's sounds (#81).
     pub fn delete_sound(&self, server: &str, sound: &str, user: &str) -> Result<()> {
         self.call("DELETE", &format!("/sounds/{server}/{sound}?user={user}"), None).map(|_| ())
+    }
+
+    /// The shared settings (#94). A Worker older than #94 has none.
+    pub fn settings(&self) -> Result<Settings> {
+        let (status, v) = self.call_raw("GET", "/settings", None)?;
+        if status == 404 {
+            return Ok(Settings { available: false, events: false, announce_channel: None });
+        }
+        Ok(serde_json::from_value(check(status, v)?).context("reading the settings")?)
+    }
+
+    /// Sets the channel for invite links to new servers; `None` turns it off.
+    pub fn set_announce_channel(&self, channel: Option<&str>, user: &str) -> Result<Settings> {
+        let v = self.call("PUT", "/settings", Some(json!({ "user": user, "announce_channel": channel })))?;
+        Ok(serde_json::from_value(v).context("reading the settings")?)
+    }
+
+    /// A server's text channels the bot can post in.
+    pub fn channels(&self, server: &str, user: &str) -> Result<Vec<Channel>> {
+        let v = self.call("GET", &format!("/servers/{server}/channels?user={user}"), None)?;
+        Ok(serde_json::from_value(v["channels"].clone()).context("reading the channels")?)
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
@@ -379,6 +430,26 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_settings() {
+        let off: Settings = serde_json::from_value(json!({ "available": false, "announce_channel": null })).unwrap();
+        assert!(!off.available && !off.events && off.announce_channel.is_none());
+        let on: Settings = serde_json::from_value(json!({
+            "available": true,
+            "events": true,
+            "announce_channel": { "id": "1", "name": "general", "guild_id": "2", "guild_name": "Home" },
+        }))
+        .unwrap();
+        let c = on.announce_channel.unwrap();
+        assert_eq!((c.name.as_deref(), c.guild_name.as_deref(), c.missing), (Some("general"), Some("Home"), false));
+        let gone: Settings = serde_json::from_value(json!({
+            "available": true,
+            "announce_channel": { "id": "1", "name": null, "guild_id": null, "guild_name": null, "missing": true },
+        }))
+        .unwrap();
+        assert!(gone.announce_channel.unwrap().missing);
+    }
 
     #[test]
     fn encodes_base64() {
