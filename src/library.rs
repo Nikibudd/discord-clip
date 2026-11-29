@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use windows::core::PCWSTR;
 
 use crate::audio::{Audio, Format};
-use crate::volumes::Volumes;
+use crate::volumes::{Line, Volumes};
 
 /// Number of bars in a clip's waveform.
 pub const WAVEFORM_BARS: usize = 48;
@@ -456,46 +456,57 @@ pub enum Tracks {
 }
 
 impl Tracks {
-    /// Gains of the Discord and mic tracks for this choice.
-    pub fn gains(self, v: Volumes) -> (f32, f32) {
+    /// Volume lines of the Discord and mic tracks for this choice.
+    pub fn lines(self, v: &Volumes) -> (Line, Line) {
         match self {
-            Tracks::Both => (v.discord, v.mic),
-            Tracks::Discord => (v.discord, 0.0),
-            Tracks::Mic => (0.0, v.mic),
+            Tracks::Both => (v.discord.clone(), v.mic.clone()),
+            Tracks::Discord => (v.discord.clone(), Line::flat(0.0)),
+            Tracks::Mic => (Line::flat(0.0), v.mic.clone()),
         }
     }
+}
+
+/// A volume line's gain for each frame (`rate` per second), as an iterator.
+/// Cheap when the line is the same throughout.
+pub fn frame_gains(line: &Line, rate: u32) -> impl Iterator<Item = f32> + '_ {
+    let constant = line.constant();
+    let rate = rate.max(1) as f32;
+    (0usize..).map(move |i| constant.unwrap_or_else(|| line.at(i as f32 / rate)))
 }
 
 /// Reads a clip as interleaved stereo (-1..=1) and its sample rate. Clips
 /// with separate tracks (4 channels: Discord L/R + mic L/R) are mixed at
 /// `volumes`, or reduced to one track. Mono is doubled; other layouts keep
-/// the first two channels. `tracks` and `volumes` only matter for 4-channel
-/// clips.
-pub fn read_stereo(path: &Path, tracks: Tracks, volumes: Volumes) -> Result<(Vec<f32>, u32)> {
+/// the first two channels. Clips with one track get the `discord` volume
+/// line (#96); `tracks` only matters for 4-channel clips.
+pub fn read_stereo(path: &Path, tracks: Tracks, volumes: &Volumes) -> Result<(Vec<f32>, u32)> {
     let audio = crate::audio::read(path)?;
     Ok((to_stereo(&audio, tracks, volumes), audio.rate))
 }
 
 /// `audio` as interleaved stereo; see `read_stereo`.
-fn to_stereo(audio: &Audio, tracks: Tracks, volumes: Volumes) -> Vec<f32> {
+fn to_stereo(audio: &Audio, tracks: Tracks, volumes: &Volumes) -> Vec<f32> {
     let mut samples = stereo_unclamped(audio, tracks, volumes);
-    if audio.channels == crate::clip::TRACK_CHANNELS {
-        for s in &mut samples {
-            *s = s.clamp(-1.0, 1.0);
-        }
+    for s in &mut samples {
+        *s = s.clamp(-1.0, 1.0);
     }
     samples
 }
 
-/// Like `to_stereo`, but a loud mix of two tracks can go past -1..=1 (so it
-/// can be scaled down instead of clipped).
-fn stereo_unclamped(audio: &Audio, tracks: Tracks, volumes: Volumes) -> Vec<f32> {
-    let (d, m) = tracks.gains(volumes);
+/// Like `to_stereo`, but a loud mix can go past -1..=1 (so it can be scaled
+/// down instead of clipped).
+fn stereo_unclamped(audio: &Audio, tracks: Tracks, volumes: &Volumes) -> Vec<f32> {
+    let (d, m) = tracks.lines(volumes);
+    let gains = frame_gains(&d, audio.rate);
     match audio.channels.max(1) as usize {
-        1 => audio.samples.iter().flat_map(|&s| [s, s]).collect(),
-        2 => audio.samples.clone(),
-        4 => audio.samples.chunks_exact(4).flat_map(|f| [f[0] * d + f[2] * m, f[1] * d + f[3] * m]).collect(),
-        n => audio.samples.chunks_exact(n).flat_map(|f| [f[0], f[1]]).collect(),
+        1 => audio.samples.iter().zip(gains).flat_map(|(&s, g)| [s * g, s * g]).collect(),
+        4 => audio
+            .samples
+            .chunks_exact(4)
+            .zip(gains.zip(frame_gains(&m, audio.rate)))
+            .flat_map(|(f, (d, m))| [f[0] * d + f[2] * m, f[1] * d + f[3] * m])
+            .collect(),
+        n => audio.samples.chunks_exact(n).zip(gains).flat_map(|(f, g)| [f[0] * g, f[1] * g]).collect(),
     }
 }
 
@@ -557,8 +568,12 @@ fn make_discord_ready_with(
     remove: impl Fn(&Path) -> Result<()>,
 ) -> Result<DiscordReady> {
     let audio = crate::audio::read(src)?;
-    let part = if start <= 0.0 && end >= 1.0 { audio } else { trimmed(&audio, start, end)? };
-    let mut stereo = Audio { samples: stereo_unclamped(&part, Tracks::Both, volumes), channels: 2, rate: part.rate };
+    let whole = start <= 0.0 && end >= 1.0;
+    // The volume lines (#96) start where the part does.
+    let length = audio.seconds();
+    let volumes = if whole { volumes } else { volumes.trimmed(start * length, end * length) };
+    let part = if whole { audio } else { trimmed(&audio, start, end)? };
+    let mut stereo = Audio { samples: stereo_unclamped(&part, Tracks::Both, &volumes), channels: 2, rate: part.rate };
     let seconds = stereo.seconds();
     if too_long_for_soundboard(seconds) {
         return Ok(DiscordReady::TooLong(seconds));
@@ -617,11 +632,11 @@ pub fn channels(path: &Path) -> Result<u16> {
 }
 
 /// The file to hand to Discord (clipboard): the clip itself if it's a normal
-/// stereo clip, otherwise a stereo mix (or one track) at the clip's
-/// `volumes`, in the clip's format, written to a temporary file named like
-/// the clip.
+/// stereo clip at its recorded volume, otherwise a stereo mix (or one track)
+/// at the clip's `volumes`, in the clip's format, written to a temporary file
+/// named like the clip.
 pub fn shareable_copy(src: &Path, tracks: Tracks, volumes: Volumes) -> Result<PathBuf> {
-    if channels(src)? <= 2 {
+    if channels(src)? <= 2 && volumes.is_default() {
         return Ok(src.to_path_buf());
     }
     let dir = std::env::temp_dir().join("discord-clip-share");
@@ -636,7 +651,7 @@ pub fn shareable_copy(src: &Path, tracks: Tracks, volumes: Volumes) -> Result<Pa
     let dest = dir.join(name);
     let audio = crate::audio::read(src)?;
     let format = Format::for_copy_of(src, &audio)?;
-    let stereo = Audio { samples: to_stereo(&audio, tracks, volumes), channels: 2, rate: audio.rate };
+    let stereo = Audio { samples: to_stereo(&audio, tracks, &volumes), channels: 2, rate: audio.rate };
     crate::audio::write(&dest, &stereo, format)?;
     Ok(dest)
 }
@@ -840,25 +855,25 @@ mod tests {
         assert_eq!(analyze(&src).unwrap().channels, 4);
 
         let near = |a: f32, b: f32| (a - b).abs() < 0.001;
-        let (both, rate) = read_stereo(&src, Tracks::Both, Volumes::default()).unwrap();
+        let (both, rate) = read_stereo(&src, Tracks::Both, &Volumes::default()).unwrap();
         assert_eq!(rate, 48_000);
         assert_eq!(both.len(), 2 * 480);
         assert!(near(both[0], 0.375) && near(both[1], 0.25), "{:?}", &both[..2]);
-        let (discord, _) = read_stereo(&src, Tracks::Discord, Volumes::default()).unwrap();
+        let (discord, _) = read_stereo(&src, Tracks::Discord, &Volumes::default()).unwrap();
         assert!(near(discord[0], 0.25) && near(discord[1], 0.5));
-        let (mic, _) = read_stereo(&src, Tracks::Mic, Volumes::default()).unwrap();
+        let (mic, _) = read_stereo(&src, Tracks::Mic, &Volumes::default()).unwrap();
         assert!(near(mic[0], 0.125) && near(mic[1], -0.25));
 
         // Per-clip volumes (#7): Discord at 50%, mic at 200%.
-        let v = Volumes { discord: 0.5, mic: 2.0 };
-        let (mixed, _) = read_stereo(&src, Tracks::Both, v).unwrap();
+        let v = Volumes::flat(0.5, 2.0);
+        let (mixed, _) = read_stereo(&src, Tracks::Both, &v).unwrap();
         assert!(near(mixed[0], 0.375) && near(mixed[1], -0.25), "{:?}", &mixed[..2]);
-        let (mic, _) = read_stereo(&src, Tracks::Mic, v).unwrap();
+        let (mic, _) = read_stereo(&src, Tracks::Mic, &v).unwrap();
         assert!(near(mic[0], 0.25) && near(mic[1], -0.5));
-        let (muted, _) = read_stereo(&src, Tracks::Both, Volumes { discord: 0.0, mic: 1.0 }).unwrap();
+        let (muted, _) = read_stereo(&src, Tracks::Both, &Volumes::flat(0.0, 1.0)).unwrap();
         assert!(near(muted[0], 0.125) && near(muted[1], -0.25));
-        let adjusted = shareable_copy(&src, Tracks::Both, v).unwrap();
-        let (adjusted, _) = read_stereo(&adjusted, Tracks::Both, Volumes::default()).unwrap();
+        let adjusted = shareable_copy(&src, Tracks::Both, v.clone()).unwrap();
+        let (adjusted, _) = read_stereo(&adjusted, Tracks::Both, &Volumes::default()).unwrap();
         assert!(near(adjusted[0], 0.375) && near(adjusted[1], -0.25));
 
         // Shared copies are stereo files named after the clip.
@@ -907,7 +922,7 @@ mod tests {
             make_discord_ready_with(p, start, end, v, |p| Ok(std::fs::remove_file(p)?)).unwrap()
         };
 
-        let v = Volumes { discord: 1.0, mic: 0.0 };
+        let v = Volumes::flat(1.0, 0.0);
         let DiscordReady::Done(out) = ready(&src, 0.0, 1.0, v) else { panic!("too long?") };
         assert_eq!(out.file_name().unwrap(), "discord_clip_20261113_120000 Bob.mp3");
         assert!(!src.exists(), "the original is gone");
@@ -935,6 +950,38 @@ mod tests {
         // Running it on an MP3 replaces it in place.
         let DiscordReady::Done(again) = ready(&five, 0.0, 1.0, Volumes::default()) else { panic!() };
         assert_eq!(again, five);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #96: volume lines that change over the clip, on a one-track clip too.
+    #[test]
+    fn volume_lines_change_over_the_clip() {
+        use crate::volumes::Key;
+        let dir = std::env::temp_dir().join(format!("discord-clip-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1 s of stereo at 0.5.
+        let src = dir.join("discord_clip_20261129_120000.wav");
+        crate::clip::write_wav(&src, &vec![0.5f32; 2 * 48_000]).unwrap();
+        // Silent for the first half, full volume after.
+        let line = Line { level: 1.0, keys: vec![Key { at: 0.49, gain: 0.0 }, Key { at: 0.5, gain: 1.0 }] };
+        let v = Volumes { discord: line, mic: Line::flat(1.0) };
+
+        // A one-track clip at its recorded volume is shared as it is; with a
+        // line, a mixed copy is.
+        assert_eq!(shareable_copy(&src, Tracks::Both, Volumes::default()).unwrap(), src);
+        let copy = shareable_copy(&src, Tracks::Both, v.clone()).unwrap();
+        assert_ne!(copy, src);
+        let (s, _) = read_stereo(&copy, Tracks::Both, &Volumes::default()).unwrap();
+        assert!(s[0].abs() < 0.01 && s[2 * 20_000].abs() < 0.01, "quiet start");
+        assert!((s[2 * 30_000] - 0.5).abs() < 0.01, "loud end");
+
+        // Making the second half Discord-ready keeps it loud: the line
+        // starts where the part does.
+        let ready = make_discord_ready_with(&src, 0.5, 1.0, v, |p| Ok(std::fs::remove_file(p)?)).unwrap();
+        let DiscordReady::Done(out) = ready else { panic!("too long?") };
+        let back = crate::audio::read(&out).unwrap();
+        let mid = back.samples.len() / 2;
+        assert!(back.samples[mid].abs() > 0.5, "still loud: {}", back.samples[mid]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -980,7 +1027,7 @@ mod tests {
             let shared = shareable_copy(&src, Tracks::Both, Volumes::default()).unwrap();
             assert_eq!(shared.extension().unwrap(), ext);
             assert_eq!(channels(&shared).unwrap(), 2);
-            let muted = shareable_copy(&src, Tracks::Both, Volumes { discord: 0.0, mic: 1.0 }).unwrap();
+            let muted = shareable_copy(&src, Tracks::Both, Volumes::flat(0.0, 1.0)).unwrap();
             let quiet = crate::audio::read(&muted).unwrap();
             assert!(quiet.samples.iter().all(|s| s.abs() < 0.01), "{format:?}");
         }
