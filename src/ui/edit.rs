@@ -40,6 +40,31 @@ const ONE_TRACK_HEIGHT: f32 = 104.0;
 const TWO_TRACK_HEIGHT: f32 = 68.0;
 const TRACK_GAP: f32 = 6.0;
 const TRACK_NAMES: [&str; 2] = ["Discord", "Mic"];
+/// The volume lines (#96).
+const LINE_COLOR: Color32 = rgb(0xF0, 0xB2, 0x32);
+/// Discord's link colour.
+const LINK: Color32 = rgb(0x00, 0xA8, 0xFC);
+/// Dragging a line this close to 100% snaps to it.
+const SNAP: f32 = 0.04;
+
+/// Height of `gain` on a volume line drawn in `bars`: bottom 0%, top 200%.
+fn y_of(bars: Rect, gain: f32) -> f32 {
+    bars.bottom() - (gain / Volumes::MAX).clamp(0.0, 1.0) * bars.height()
+}
+
+/// The gain at height `y` in `bars` (see `y_of`), snapping to 100%.
+fn gain_at(bars: Rect, y: f32) -> f32 {
+    let g = ((bars.bottom() - y) / bars.height().max(1.0) * Volumes::MAX).clamp(0.0, Volumes::MAX);
+    if (g - 1.0).abs() < SNAP {
+        1.0
+    } else {
+        g
+    }
+}
+
+fn percent(gain: f32) -> String {
+    format!("{}%", (gain * 100.0).round() as u32)
+}
 
 pub struct EditDialog {
     clip: ClipFile,
@@ -52,6 +77,11 @@ pub struct EditDialog {
     /// Volumes of the tracks (#7) as set in the dialog, and as stored.
     volumes: Volumes,
     stored_volumes: Volumes,
+    /// A keyframe being dragged on a volume line (#96).
+    line_drag: Option<LineDrag>,
+    /// The mouse button went down on a volume line, so the press isn't
+    /// also a click on the waveform (seeking).
+    line_press: bool,
     player: Option<Playback>,
     error: Option<String>,
     /// Opened from Make Discord-ready on a clip that's too long (#25).
@@ -82,6 +112,21 @@ enum Handle {
     End,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LineDrag {
+    track: usize,
+    key: usize,
+}
+
+/// What's under the mouse on the volume lines (#96).
+#[derive(Clone, Copy, Debug)]
+enum LineHit {
+    /// A keyframe: track, index.
+    Key(usize, usize),
+    /// The line itself, between keyframes: track, seconds.
+    Line(usize, f32),
+}
+
 impl EditDialog {
     pub fn open(clip: &ClipFile, volumes: Volumes) -> anyhow::Result<EditDialog> {
         let a = library::analyze_tracks(&clip.path, BARS)?;
@@ -91,8 +136,10 @@ impl EditDialog {
             seconds: a.seconds.max(0.01),
             start: 0.0,
             end: 1.0,
+            stored_volumes: volumes.clone(),
+            line_drag: None,
+            line_press: false,
             volumes,
-            stored_volumes: volumes,
             player: None,
             error: None,
             soundboard: false,
@@ -125,6 +172,16 @@ impl EditDialog {
 
     fn trimmed(&self) -> bool {
         self.start > 0.0 || self.end < 1.0
+    }
+
+    /// The volumes for the saved clip: the volume lines (#96) start where the
+    /// selection does.
+    fn saved_volumes(&self) -> Volumes {
+        if self.trimmed() {
+            self.volumes.trimmed(self.start * self.seconds, self.end * self.seconds)
+        } else {
+            self.volumes.clone()
+        }
     }
 
     /// Anything to save?
@@ -196,6 +253,14 @@ impl EditDialog {
         ui.add_space(16.0);
 
         self.waveform(ui);
+        ui.add_space(4.0);
+        text(
+            ui,
+            "Drag the yellow volume line up or down to change the volume there. Drag a point to move it; right-click it to remove it.",
+            13.0,
+            Weight::Regular,
+            pal().text_muted,
+        );
         self.people(ui);
         ui.add_space(14.0);
 
@@ -245,7 +310,7 @@ impl EditDialog {
             .show(ui, |ui| {
                 let w = ui.available_width();
                 ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::right_to_left(Align::Center), |ui| {
-                    let (start, end, volumes) = (self.start, self.end, self.volumes);
+                    let (start, end, volumes) = (self.start, self.end, self.saved_volumes());
                     let save_hint = if self.trimmed() {
                         "Replaces this clip with the selection; the original goes to the Recycle Bin"
                     } else {
@@ -253,7 +318,7 @@ impl EditDialog {
                     };
                     let hint = if changed { save_hint } else { "Nothing changed yet" };
                     if button_enabled(ui, "Save", ButtonKind::Primary, 32.0, changed).on_hover_text(hint).clicked() {
-                        *choice = Some(Choice::Save { start, end, volumes });
+                        *choice = Some(Choice::Save { start, end, volumes: volumes.clone() });
                     }
                     let hint = if changed { "Keeps the original" } else { "Nothing changed yet" };
                     if button_enabled(ui, "Save as new clip", ButtonKind::Secondary, 32.0, changed).on_hover_text(hint).clicked() {
@@ -271,7 +336,7 @@ impl EditDialog {
     fn volume_sliders(&mut self, ui: &mut Ui) {
         const GAP: f32 = 24.0;
         let w = (ui.available_width() - GAP) / 2.0;
-        let before = self.volumes;
+        let before = self.volumes.clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             for (track, name) in TRACK_NAMES.iter().enumerate() {
@@ -279,20 +344,33 @@ impl EditDialog {
                     ui.add_space(GAP);
                 }
                 ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::top_down(Align::Min), |ui| {
-                    let value = if track == 0 { &mut self.volumes.discord } else { &mut self.volumes.mic };
+                    let line = self.volumes.track_mut(track);
                     ui.allocate_ui_with_layout(vec2(w, 18.0), Layout::left_to_right(Align::Center), |ui| {
                         text(ui, *name, 14.0, Weight::Semibold, pal().text_normal);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            text(ui, format!("{}%", (*value * 100.0).round() as u32), 14.0, Weight::Semibold, pal().header_primary);
+                            if line.keys.is_empty() {
+                                text(ui, percent(line.level), 14.0, Weight::Semibold, pal().header_primary);
+                            } else if ui.link(egui::RichText::new("Reset").font(font(14.0, Weight::Semibold)).color(LINK)).clicked() {
+                                // Back to one volume: the line's at the start.
+                                line.level = line.keys[0].gain;
+                                line.keys.clear();
+                            }
                         });
                     });
-                    slider(ui, value, 0.0..=Volumes::MAX, 0.05, true);
+                    if line.keys.is_empty() {
+                        slider(ui, &mut line.level, 0.0..=Volumes::MAX, 0.05, true);
+                    } else {
+                        ui.add_space(8.0);
+                        let n = line.keys.len();
+                        let msg = format!("Set by the volume line ({n} point{})", if n == 1 { "" } else { "s" });
+                        text(ui, msg, 13.0, Weight::Regular, pal().text_muted);
+                    }
                 });
             }
         });
         if self.volumes != before {
             if let Some(p) = &mut self.player {
-                p.set_volumes(self.volumes);
+                p.set_volumes(&self.volumes);
             }
         }
     }
@@ -312,6 +390,19 @@ impl EditDialog {
         let frac_at = |x: f32| ((x - left) / (right - left)).clamp(0.0, 1.0);
         let min_gap = (MIN_SECONDS / self.seconds).min(1.0);
 
+        // Each track's box, and the area of its bars and volume line.
+        let boxes: Vec<(Rect, Rect)> = (0..self.tracks.len())
+            .map(|t| {
+                let top = panel.top() + t as f32 * (track_h + TRACK_GAP);
+                let rect = Rect::from_x_y_ranges(panel.x_range(), top..=top + track_h);
+                // Two tracks: room for the name in the corner.
+                let (above, below) = if n > 1 { (22.0, 6.0) } else { (12.0, 12.0) };
+                (rect, Rect::from_min_max(pos2(left, rect.top() + above), pos2(right, rect.bottom() - below)))
+            })
+            .collect();
+        // The volume lines (#96) first: a press on one isn't a seek.
+        let line_hit = self.volume_line_input(ui, &boxes, (left, right));
+
         // Scrubbing, like on the cards: click or drag on the waveforms to move
         // the playhead (inside the selection). While dragging, the playhead
         // follows the mouse; playback jumps there on release. Registered
@@ -321,7 +412,8 @@ impl EditDialog {
         let scrub = ui
             .interact(panel, ui.make_persistent_id("edit-scrub"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let pointer_at = scrub.interact_pointer_pos().map(|p| in_selection(frac_at(p.x)));
+        let line_press = self.line_press;
+        let pointer_at = scrub.interact_pointer_pos().filter(|_| !line_press).map(|p| in_selection(frac_at(p.x)));
         let dragging = scrub.dragged() || scrub.is_pointer_button_down_on();
         let drag_at = pointer_at.filter(|_| dragging);
         let released_at = pointer_at.filter(|_| scrub.drag_stopped() || scrub.clicked());
@@ -348,6 +440,15 @@ impl EditDialog {
             }
         }
 
+        if !hovered_handle {
+            match (self.line_drag, line_hit) {
+                (Some(_), _) => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
+                (None, Some(LineHit::Key(..))) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
+                (None, Some(LineHit::Line(..))) => ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical),
+                (None, None) => {}
+            }
+        }
+
         if let Some(at) = released_at {
             self.seek(at);
         }
@@ -355,26 +456,24 @@ impl EditDialog {
         let head = drag_at.or(released_at).or(self.player.as_ref().map(|p| p.position()));
         self.head = head;
         let painter = ui.painter();
-        for (t, peaks) in self.tracks.iter().enumerate() {
-            let top = panel.top() + t as f32 * (track_h + TRACK_GAP);
-            let rect = Rect::from_x_y_ranges(panel.x_range(), top..=top + track_h);
+        let seconds = self.seconds;
+        let x_of = |s: f32| x_at(s / seconds);
+        for ((t, peaks), &(rect, bars)) in self.tracks.iter().enumerate().zip(&boxes) {
             painter.rect_filled(rect, CornerRadius::same(6), pal().bg_tertiary);
             let sel = Rect::from_x_y_ranges(x_at(self.start)..=x_at(self.end), rect.y_range());
             painter.rect_filled(sel, CornerRadius::ZERO, mix(pal().bg_tertiary, BLURPLE, 0.14));
-            // Two tracks: name in the corner, bars below it, sized by volume.
-            let (bars, gain) = if n > 1 {
+            // Two tracks: name in the corner, bars below it.
+            if n > 1 {
                 painter.text(rect.left_top() + vec2(10.0, 5.0), egui::Align2::LEFT_TOP, TRACK_NAMES[t], font(12.0, Weight::Bold), pal().header_secondary);
-                let gain = if t == 0 { self.volumes.discord } else { self.volumes.mic };
-                (Rect::from_min_max(pos2(left, rect.top() + 22.0), pos2(right, rect.bottom() - 6.0)), gain)
-            } else {
-                (Rect::from_min_max(pos2(left, rect.top() + 12.0), pos2(right, rect.bottom() - 12.0)), 1.0)
-            };
+            }
+            // Bars are sized by the volume at their time.
+            let line = self.volumes.track(t);
             let step = bars.width() / peaks.len() as f32;
             let bar_w = (step * 0.6).max(1.5);
             for (i, p) in peaks.iter().enumerate() {
                 let f = (i as f32 + 0.5) / peaks.len() as f32;
                 let x = bars.left() + step * (i as f32 + 0.5);
-                let h = ((p * gain).min(1.0) * bars.height()).max(3.0);
+                let h = ((p * line.at(f * seconds)).min(1.0) * bars.height()).max(3.0);
                 let inside = f >= self.start && f <= self.end;
                 let color = if !inside {
                     pal().gray_btn
@@ -384,6 +483,25 @@ impl EditDialog {
                     pal().text_normal
                 };
                 painter.rect_filled(Rect::from_center_size(pos2(x, bars.center().y), vec2(bar_w, h)), CornerRadius::same(1), color);
+            }
+
+            // The volume line (#96): a faint guide at 100%, then the line
+            // through the keyframes, flat before the first and after the last.
+            let guide = y_of(bars, 1.0);
+            let mut x = bars.left();
+            while x < bars.right() {
+                let to = (x + 4.0).min(bars.right());
+                painter.line_segment([pos2(x, guide), pos2(to, guide)], Stroke::new(1.0, pal().gray_btn));
+                x += 8.0;
+            }
+            let mut points = vec![pos2(bars.left(), y_of(bars, line.at(0.0)))];
+            points.extend(line.keys.iter().map(|k| pos2(x_of(k.at), y_of(bars, k.gain))));
+            points.push(pos2(bars.right(), y_of(bars, line.at(seconds))));
+            painter.add(egui::Shape::line(points, Stroke::new(2.0, LINE_COLOR)));
+            for (i, k) in line.keys.iter().enumerate() {
+                let active = matches!(line_hit, Some(LineHit::Key(kt, ki)) if kt == t && ki == i);
+                let c = pos2(x_of(k.at), y_of(bars, k.gain));
+                painter.circle(c, if active { 6.0 } else { 4.5 }, LINE_COLOR, Stroke::new(1.5, pal().bg_tertiary));
             }
         }
 
@@ -403,6 +521,25 @@ impl EditDialog {
             painter.line_segment([pos2(x, panel.top() + 4.0), pos2(x, panel.bottom() - 4.0)], Stroke::new(2.0, pal().header_primary));
         }
 
+        // The volume (and time) under the mouse on a volume line.
+        if let (Some(hit), Some(p)) = (line_hit, ui.input(|i| i.pointer.hover_pos())) {
+            let (at, gain) = match hit {
+                LineHit::Key(t, i) => {
+                    let k = self.volumes.track(t).keys[i];
+                    (k.at, k.gain)
+                }
+                LineHit::Line(t, at) => (at, self.volumes.track(t).at(at)),
+            };
+            let label = format!("{} · {}", percent(gain), clock_precise(at));
+            let galley = painter.layout_no_wrap(label, font(12.0, Weight::Semibold), pal().header_primary);
+            let size = galley.size() + vec2(12.0, 6.0);
+            // Above the mouse, kept inside the waveform.
+            let min = pos2((p.x - size.x / 2.0).clamp(panel.left(), (panel.right() - size.x).max(panel.left())), p.y - size.y - 12.0);
+            let bg = Rect::from_min_size(min, size);
+            painter.rect_filled(bg, CornerRadius::same(4), pal().bg_floating);
+            painter.galley(bg.min + vec2(6.0, 3.0), galley, pal().header_primary);
+        }
+
         // Times under the handles, kept apart so they don't overlap.
         ui.add_space(6.0);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
@@ -420,6 +557,95 @@ impl EditDialog {
         );
         ui.painter().galley(pos2(sx, row.top()), start_label, pal().header_secondary);
         ui.painter().galley(pos2(ex, row.top()), end_label, pal().header_secondary);
+    }
+
+    /// Dragging, adding and removing keyframes on the volume lines (#96),
+    /// from the raw mouse input so it can take presses away from seeking.
+    /// `boxes` are the tracks' boxes and bar areas. Returns what's under the
+    /// mouse (or being dragged).
+    fn volume_line_input(&mut self, ui: &Ui, boxes: &[(Rect, Rect)], (left, right): (f32, f32)) -> Option<LineHit> {
+        let seconds = self.seconds;
+        let x_of = |s: f32| left + s / seconds * (right - left);
+        let time_at = |x: f32| ((x - left) / (right - left)).clamp(0.0, 1.0) * seconds;
+        let (pointer, pressed, down, right_click, double) = ui.input(|i| {
+            let p = &i.pointer;
+            (p.hover_pos(), p.primary_pressed(), p.primary_down(), p.secondary_clicked(), p.button_double_clicked(egui::PointerButton::Primary))
+        });
+        // Only inside this dialog's waveform (not under a menu or popup).
+        let pointer = pointer.filter(|_| ui.ui_contains_pointer() || self.line_drag.is_some());
+
+        if let Some(d) = self.line_drag {
+            if !down {
+                self.line_drag = None;
+            } else if let (Some(p), Some(&(_, bars))) = (pointer, boxes.get(d.track)) {
+                let line = self.volumes.track_mut(d.track);
+                // Between its neighbours, inside the clip.
+                let lo = if d.key > 0 { line.keys[d.key - 1].at + 0.01 } else { 0.0 };
+                let hi = line.keys.get(d.key + 1).map_or(seconds, |k| k.at - 0.01);
+                let k = &mut line.keys[d.key];
+                k.at = time_at(p.x).min(hi).max(lo);
+                k.gain = gain_at(bars, p.y);
+                self.volumes_changed();
+                return Some(LineHit::Key(d.track, d.key));
+            } else {
+                return Some(LineHit::Key(d.track, d.key));
+            }
+        }
+
+        let p = pointer?;
+        // The trim handles win near them.
+        let near_handle = [self.start, self.end].iter().any(|f| (p.x - (left + f * (right - left))).abs() < 10.0);
+        let hit = if near_handle {
+            None
+        } else {
+            boxes.iter().enumerate().find_map(|(t, &(_, bars))| {
+                if !bars.expand2(vec2(6.0, 8.0)).contains(p) {
+                    return None;
+                }
+                let line = self.volumes.track(t);
+                let on_key = line.keys.iter().position(|k| pos2(x_of(k.at), y_of(bars, k.gain)).distance(p) < 8.0);
+                if let Some(i) = on_key {
+                    return Some(LineHit::Key(t, i));
+                }
+                let at = time_at(p.x);
+                ((y_of(bars, line.at(at)) - p.y).abs() < 6.0).then_some(LineHit::Line(t, at))
+            })
+        };
+        if pressed {
+            self.line_press = hit.is_some();
+        }
+        match hit {
+            Some(LineHit::Key(t, i)) if right_click || double => {
+                let line = self.volumes.track_mut(t);
+                let removed = line.keys.remove(i);
+                // The last one gone: stay at its volume.
+                if line.keys.is_empty() {
+                    line.level = removed.gain;
+                }
+                self.volumes_changed();
+                return None;
+            }
+            Some(LineHit::Key(t, i)) if pressed => self.line_drag = Some(LineDrag { track: t, key: i }),
+            Some(LineHit::Line(t, at)) if pressed => {
+                let line = self.volumes.track_mut(t);
+                if line.keys.len() < crate::volumes::MAX_KEYS {
+                    let key = line.keys.partition_point(|k| k.at < at);
+                    let gain = line.at(at);
+                    line.keys.insert(key, crate::volumes::Key { at, gain });
+                    self.line_drag = Some(LineDrag { track: t, key });
+                    return Some(LineHit::Key(t, key));
+                }
+            }
+            _ => {}
+        }
+        hit
+    }
+
+    /// The volumes changed in the dialog: playback follows straight away.
+    fn volumes_changed(&mut self) {
+        if let Some(p) = &mut self.player {
+            p.set_volumes(&self.volumes);
+        }
     }
 
     /// The people who talk in the clip (#67): a row each, with their
@@ -547,7 +773,7 @@ impl EditDialog {
                 Ok(())
             }
             Some(p) => p.resume(),
-            None => match Playback::start(&self.clip.path, self.start, self.volumes) {
+            None => match Playback::start(&self.clip.path, self.start, self.volumes.clone()) {
                 Ok(p) => {
                     self.player = Some(p);
                     Ok(())
@@ -565,7 +791,7 @@ impl EditDialog {
     fn seek(&mut self, at: f32) {
         let result = match &mut self.player {
             Some(p) => p.seek(at),
-            None => Playback::start(&self.clip.path, at, self.volumes).map(|p| self.player = Some(p)),
+            None => Playback::start(&self.clip.path, at, self.volumes.clone()).map(|p| self.player = Some(p)),
         };
         if let Err(e) = result {
             self.error = Some(format!("Couldn't play the clip: {e:#}"));
